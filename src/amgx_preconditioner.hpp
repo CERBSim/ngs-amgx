@@ -50,7 +50,6 @@ namespace ngs_amgx
     // AMGX handles (from amgx_c.h)
 
     mutable AMGX_config_handle cfg = nullptr;
-    mutable AMGX_resources_handle rsrc = nullptr;
     mutable AMGX_matrix_handle A = nullptr;
     mutable AMGX_vector_handle amgx_x = nullptr;
     mutable AMGX_vector_handle amgx_b = nullptr;

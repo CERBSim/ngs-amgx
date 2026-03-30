@@ -18,6 +18,12 @@ namespace ngs_amgx
     std::mutex amgx_mutex;
     std::atomic<int> amgx_refcount{0};
 
+    // Shared across all AMGXPreconditioner instances so that AMGX uses a
+    // single device memory pool.  Destroyed together with AMGX_finalize()
+    // when the last instance goes away.
+    AMGX_config_handle    shared_rsrc_cfg = nullptr;
+    AMGX_resources_handle shared_rsrc     = nullptr;
+
     void PrintCallback(const char *msg, int length)
     {
       if (!msg || length <= 0) return;
@@ -89,14 +95,17 @@ namespace ngs_amgx
 
   AMGXPreconditioner :: ~AMGXPreconditioner ()
   {
-    FreeResources();
-
     std::lock_guard<std::mutex> lock(amgx_mutex);
+    FreeResources();
     if (initialized)
     {
       int remaining = --amgx_refcount;
       if (remaining == 0)
+      {
+        if (shared_rsrc) { AMGX_resources_destroy(shared_rsrc); shared_rsrc = nullptr; }
+        if (shared_rsrc_cfg) { AMGX_config_destroy(shared_rsrc_cfg); shared_rsrc_cfg = nullptr; }
         AMGX_finalize();
+      }
     }
   }
 
@@ -115,9 +124,15 @@ namespace ngs_amgx
         char *ver = nullptr, *date = nullptr, *time = nullptr;
         AMGX_get_api_version(&major, &minor);
         AMGX_get_build_info_strings(&ver, &date, &time);
-        std::cout << "AMGX API version: " << major << "." << minor << std::endl;
-        if (ver && date && time)
-          std::cout << "AMGX build: " << ver << " (" << date << " " << time << ")" << std::endl;
+        // std::cout << "AMGX API version: " << major << "." << minor << std::endl;
+        // if (ver && date && time)
+          // std::cout << "AMGX build: " << ver << " (" << date << " " << time << ")" << std::endl;
+
+        // One shared resource handle (and its backing config) for all instances
+        // so that AMGX keeps a single device memory pool.
+        CheckAMGX(AMGX_config_create(&shared_rsrc_cfg, ""), "AMGX_config_create(shared)");
+        CheckAMGX(AMGX_resources_create_simple(&shared_rsrc, shared_rsrc_cfg),
+                  "AMGX_resources_create_simple(shared)");
       }
       initialized = true;
     }
@@ -129,7 +144,7 @@ namespace ngs_amgx
     if (amgx_x) { AMGX_vector_destroy(amgx_x); amgx_x = nullptr; }
     if (amgx_b) { AMGX_vector_destroy(amgx_b); amgx_b = nullptr; }
     if (A)      { AMGX_matrix_destroy(A); A = nullptr; }
-    if (rsrc)   { AMGX_resources_destroy(rsrc); rsrc = nullptr; }
+    // Note: resources (shared_rsrc) are shared – destroyed only at AMGX_finalize time.
     if (cfg)    { AMGX_config_destroy(cfg); cfg = nullptr; }
     setup_done = false;
   }
@@ -211,10 +226,10 @@ namespace ngs_amgx
       last_n = n_free;
       last_nnz = nnz;
     }
-    std::cout << "AMGXPreconditioner: mode=" << int(amgx_mode)
-              << " config='" << config_string << "'" << std::endl;
-    std::cout << "AMGXPreconditioner: matrix type=" << typeid(*sp).name()
-              << " n_free=" << n_free << " nnz=" << nnz << std::endl;
+    // std::cout << "AMGXPreconditioner: mode=" << int(amgx_mode)
+              // << " config='" << config_string << "'" << std::endl;
+    // std::cout << "AMGXPreconditioner: matrix type=" << typeid(*sp).name()
+              // << " n_free=" << n_free << " nnz=" << nnz << std::endl;
 
     if (FileExists(config_string))
     {
@@ -226,16 +241,14 @@ namespace ngs_amgx
       if (!cfg)
         CheckAMGX(AMGX_config_create(&cfg, config_string.c_str()), "AMGX_config_create");
     }
-    if (!rsrc)
-      CheckAMGX(AMGX_resources_create_simple(&rsrc, cfg), "AMGX_resources_create_simple");
     if (!A)
-      CheckAMGX(AMGX_matrix_create(&A, rsrc, amgx_mode), "AMGX_matrix_create");
+      CheckAMGX(AMGX_matrix_create(&A, shared_rsrc, amgx_mode), "AMGX_matrix_create");
     if (!amgx_x)
-      CheckAMGX(AMGX_vector_create(&amgx_x, rsrc, amgx_mode), "AMGX_vector_create(x)");
+      CheckAMGX(AMGX_vector_create(&amgx_x, shared_rsrc, amgx_mode), "AMGX_vector_create(x)");
     if (!amgx_b)
-      CheckAMGX(AMGX_vector_create(&amgx_b, rsrc, amgx_mode), "AMGX_vector_create(b)");
+      CheckAMGX(AMGX_vector_create(&amgx_b, shared_rsrc, amgx_mode), "AMGX_vector_create(b)");
     if (!solver)
-      CheckAMGX(AMGX_solver_create(&solver, rsrc, amgx_mode, cfg), "AMGX_solver_create");
+      CheckAMGX(AMGX_solver_create(&solver, shared_rsrc, amgx_mode, cfg), "AMGX_solver_create");
 
     CheckAMGX(AMGX_matrix_upload_all(A, n_free, nnz, 1, 1,
                                     row_ptrs_buf.data(),
