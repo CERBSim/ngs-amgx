@@ -77,7 +77,7 @@ namespace ngs_amgx
       "config_version=2, solver(main)=AMG, main:algorithm=AGGREGATION, main:selector=SIZE_2, main:coarse_solver=DENSE_LU_SOLVER, main:max_iters=1, main:tolerance=0"
     );
     amgx_mode = ParseMode(flags.GetStringFlag("mode", "dDDI"));
-    free_dofs = bfa->GetFESpace()->GetFreeDofs();
+    free_dofs = bfa->GetFESpace()->GetFreeDofs(bfa->UsesEliminateInternal());
   }
 
   AMGXPreconditioner :: AMGXPreconditioner (std::shared_ptr<ngcomp::BilinearForm> bfa,
@@ -90,7 +90,7 @@ namespace ngs_amgx
       "config_version=2, solver(main)=AMG, main:algorithm=AGGREGATION, main:selector=SIZE_2, main:coarse_solver=DENSE_LU_SOLVER, main:max_iters=1, main:tolerance=0"
     );
     amgx_mode = ParseMode(flags.GetStringFlag("mode", "dDDI"));
-    free_dofs = bfa->GetFESpace()->GetFreeDofs();
+    free_dofs = bfa->GetFESpace()->GetFreeDofs(bfa->UsesEliminateInternal());
   }
 
   AMGXPreconditioner :: ~AMGXPreconditioner ()
