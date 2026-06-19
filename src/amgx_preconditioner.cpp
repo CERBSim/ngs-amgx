@@ -266,7 +266,7 @@ namespace ngs_amgx
     EnsureSetup();
     auto fx = x.FVDouble();
     auto fy = y.FVDouble();
-    y = 0.0;
+    fy = 0.0;
 
     int n_free = static_cast<int>(free_dof_indices.Size());
     if (n_free == 0) return;
