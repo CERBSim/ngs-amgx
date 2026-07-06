@@ -50,7 +50,7 @@ namespace ngs_amgx
       if (mode == "dFFI") return AMGX_mode_dFFI;
       if (mode == "hZZI") return AMGX_mode_hZZI;
       if (mode == "hZCI") return AMGX_mode_hZCI;
-      if (mode == "hCCI") return AMGX_mode_hZZI;
+      if (mode == "hCCI") return AMGX_mode_hCCI;
       if (mode == "dZZI") return AMGX_mode_dZZI;
       if (mode == "dZCI") return AMGX_mode_dZCI;
       if (mode == "dCCI") return AMGX_mode_dCCI;
