@@ -1,6 +1,7 @@
 #include "amgx_preconditioner.hpp"
 
 #include <amgx_c.h>
+#include <cuda_runtime_api.h>
 #include <atomic>
 #include <mutex>
 #include <iostream>
@@ -131,8 +132,17 @@ namespace ngs_amgx
         // One shared resource handle (and its backing config) for all instances
         // so that AMGX keeps a single device memory pool.
         CheckAMGX(AMGX_config_create(&shared_rsrc_cfg, ""), "AMGX_config_create(shared)");
-        CheckAMGX(AMGX_resources_create_simple(&shared_rsrc, shared_rsrc_cfg),
-                  "AMGX_resources_create_simple(shared)");
+        // AMGX_resources_create_simple hardcodes device 0; use the device that
+        // is current in this process instead, so AMGX runs on the same GPU as
+        // NGSolve's CUDA parts (e.g. selected via NGS_CUDA_DEVICE_INDEX).
+        int device = 0;
+        cudaError_t cerr = cudaGetDevice(&device);
+        if (cerr != cudaSuccess)
+          throw ngstd::Exception(std::string("AMGXPreconditioner: cudaGetDevice failed: ")
+                                 + cudaGetErrorString(cerr));
+        const int devices[1] = { device };
+        CheckAMGX(AMGX_resources_create(&shared_rsrc, shared_rsrc_cfg, nullptr, 1, devices),
+                  "AMGX_resources_create(shared)");
       }
       initialized = true;
     }
