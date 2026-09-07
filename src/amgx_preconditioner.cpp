@@ -1,4 +1,9 @@
 #include "amgx_preconditioner.hpp"
+#include <devicevector.hpp>
+#include <cuda_runtime.h>
+
+extern "C" void amgx_device_gather (const double * x, const int * idx, double * out, int n);
+extern "C" void amgx_device_scatter (const double * in, const int * idx, double * y, int n);
 
 #include <amgx_c.h>
 #include <cuda_runtime_api.h>
@@ -19,11 +24,16 @@ namespace ngs_amgx
     std::mutex amgx_mutex;
     std::atomic<int> amgx_refcount{0};
 
-    // Shared across all AMGXPreconditioner instances so that AMGX uses a
-    // single device memory pool.  Destroyed together with AMGX_finalize()
-    // when the last instance goes away.
+    // Shared across all AMGX instances so that AMGX uses a single device
+    // memory pool.  Destroyed together with AMGX_finalize() when the last
+    // instance goes away.
     AMGX_config_handle    shared_rsrc_cfg = nullptr;
     AMGX_resources_handle shared_rsrc     = nullptr;
+
+    const char * default_config =
+      "config_version=2, solver(main)=AMG, main:algorithm=AGGREGATION, "
+      "main:selector=SIZE_2, main:coarse_solver=DENSE_LU_SOLVER, "
+      "main:max_iters=1, main:tolerance=0";
 
     void PrintCallback(const char *msg, int length)
     {
@@ -58,44 +68,19 @@ namespace ngs_amgx
       throw ngstd::Exception("AMGX mode string not recognized: " + mode);
     }
 
-
-
     bool FileExists(const std::string &path)
     {
       std::ifstream f(path);
       return f.good();
     }
 
-
   } // namespace
 
-  AMGXPreconditioner :: AMGXPreconditioner (std::shared_ptr<ngcomp::BilinearForm> bfa,
-                                            const ngstd::Flags & flags)
-    : ngcomp::Preconditioner(bfa, flags)
-  {
-    config_string = flags.GetStringFlag(
-      "config",
-      "config_version=2, solver(main)=AMG, main:algorithm=AGGREGATION, main:selector=SIZE_2, main:coarse_solver=DENSE_LU_SOLVER, main:max_iters=1, main:tolerance=0"
-    );
-    amgx_mode = ParseMode(flags.GetStringFlag("mode", "dDDI"));
-    free_dofs = bfa->GetFESpace()->GetFreeDofs(bfa->UsesEliminateInternal());
-  }
+  // ---------------------------------------------------------------- engine
 
-  AMGXPreconditioner :: AMGXPreconditioner (std::shared_ptr<ngcomp::BilinearForm> bfa,
-                                            const ngstd::Flags & flags,
-                                            const std::string & name)
-    : ngcomp::Preconditioner(bfa, flags, name)
+  AMGXEngine :: ~AMGXEngine ()
   {
-    config_string = flags.GetStringFlag(
-      "config",
-      "config_version=2, solver(main)=AMG, main:algorithm=AGGREGATION, main:selector=SIZE_2, main:coarse_solver=DENSE_LU_SOLVER, main:max_iters=1, main:tolerance=0"
-    );
-    amgx_mode = ParseMode(flags.GetStringFlag("mode", "dDDI"));
-    free_dofs = bfa->GetFESpace()->GetFreeDofs(bfa->UsesEliminateInternal());
-  }
-
-  AMGXPreconditioner :: ~AMGXPreconditioner ()
-  {
+    FreeDeviceBuffers();
     std::lock_guard<std::mutex> lock(amgx_mutex);
     FreeResources();
     if (initialized)
@@ -110,7 +95,13 @@ namespace ngs_amgx
     }
   }
 
-  void AMGXPreconditioner :: EnsureInitialized () const
+  void AMGXEngine :: Configure (const ngstd::Flags & flags)
+  {
+    config_string = flags.GetStringFlag("config", default_config);
+    amgx_mode = ParseMode(flags.GetStringFlag("mode", "dDDI"));
+  }
+
+  void AMGXEngine :: EnsureInitialized () const
   {
     if (initialized) return;
 
@@ -125,9 +116,6 @@ namespace ngs_amgx
         char *ver = nullptr, *date = nullptr, *time = nullptr;
         AMGX_get_api_version(&major, &minor);
         AMGX_get_build_info_strings(&ver, &date, &time);
-        // std::cout << "AMGX API version: " << major << "." << minor << std::endl;
-        // if (ver && date && time)
-          // std::cout << "AMGX build: " << ver << " (" << date << " " << time << ")" << std::endl;
 
         // One shared resource handle (and its backing config) for all instances
         // so that AMGX keeps a single device memory pool.
@@ -148,40 +136,37 @@ namespace ngs_amgx
     }
   }
 
-  void AMGXPreconditioner :: FreeResources ()
+  void AMGXEngine :: FreeResources ()
   {
+    FreeDeviceBuffers();
     if (solver) { AMGX_solver_destroy(solver); solver = nullptr; }
     if (amgx_x) { AMGX_vector_destroy(amgx_x); amgx_x = nullptr; }
     if (amgx_b) { AMGX_vector_destroy(amgx_b); amgx_b = nullptr; }
     if (A)      { AMGX_matrix_destroy(A); A = nullptr; }
-    // Note: resources (shared_rsrc) are shared – destroyed only at AMGX_finalize time.
+    // Note: resources (shared_rsrc) are shared - destroyed only at AMGX_finalize time.
     if (cfg)    { AMGX_config_destroy(cfg); cfg = nullptr; }
     setup_done = false;
   }
 
-  void AMGXPreconditioner :: EnsureSetup () const
+  void AMGXEngine :: EnsureSetup () const
   {
     if (setup_done) return;
     if (!solver || !A)
-      throw ngstd::Exception("AMGXPreconditioner: AMGX solver/matrix not initialized. Call Update/FinalizeLevel first.");
+      throw ngstd::Exception("AMGXEngine: AMGX solver/matrix not initialized. Call SetMatrix first.");
     CheckAMGX(AMGX_solver_setup(solver, A), "AMGX_solver_setup");
     setup_done = true;
   }
-  
-  void AMGXPreconditioner :: Update ()
-  {
-      EnsureInitialized();
-  }
 
-  void AMGXPreconditioner :: FinalizeLevel(const ngla::BaseMatrix* mat)
+  void AMGXEngine :: SetMatrix (const ngla::BaseMatrix * mat,
+                                std::shared_ptr<ngcore::BitArray> freedofs)
   {
     EnsureInitialized();
-    if (!mat) throw ngstd::Exception("AMGXPreconditioner: matrix not set");
-    this->mat = mat;
+    if (!mat) throw ngstd::Exception("AMGXEngine: matrix not set");
     auto sp = dynamic_cast<const ngla::SparseMatrix<double>*>(mat);
     if (!sp)
-      throw ngstd::Exception("AMGXPreconditioner requires a SparseMatrix<double>");
+      throw ngstd::Exception("AMGXEngine requires a SparseMatrix<double>");
 
+    free_dofs = freedofs;
     int n = sp->Height();
 
     std::vector<int> dof2free;
@@ -190,7 +175,7 @@ namespace ngs_amgx
     free_dof_indices.SetSize(0);
     for (int i = 0; i < n; ++i)
     {
-      if (free_dofs->Test(i))
+      if (!free_dofs || free_dofs->Test(i))
       {
         dof2free[i] = static_cast<int>(free_dof_indices.Size());
         free_dof_indices.Append(i);
@@ -212,7 +197,7 @@ namespace ngs_amgx
       auto cols = sp->GetRowIndices(gi);
       auto vals = sp->GetRowValues(gi);
       if (cols.Size() != vals.Size())
-        throw ngstd::Exception("AMGXPreconditioner: row size mismatch");
+        throw ngstd::Exception("AMGXEngine: row size mismatch");
       for (int j = 0; j < cols.Size(); ++j)
       {
         int gc = cols[j];
@@ -229,6 +214,18 @@ namespace ngs_amgx
 
     int nnz = static_cast<int>(col_inds_buf.size());
 
+    const_cast<AMGXEngine*>(this)->FreeDeviceBuffers();
+    if (n_free > 0)
+      {
+        auto self = const_cast<AMGXEngine*>(this);
+        cudaMalloc (&self->d_free_idx, sizeof(int) * n_free);
+        cudaMalloc (&self->d_rhs, sizeof(double) * n_free);
+        cudaMalloc (&self->d_sol, sizeof(double) * n_free);
+        cudaMemcpy (self->d_free_idx, free_dof_indices.Data(), sizeof(int) * n_free, cudaMemcpyHostToDevice);
+        self->d_n = n_free;
+        self->d_nfull = n;
+      }
+
     bool size_changed = (n_free != last_n) || (nnz != last_nnz);
     if (size_changed)
     {
@@ -236,10 +233,6 @@ namespace ngs_amgx
       last_n = n_free;
       last_nnz = nnz;
     }
-    // std::cout << "AMGXPreconditioner: mode=" << int(amgx_mode)
-              // << " config='" << config_string << "'" << std::endl;
-    // std::cout << "AMGXPreconditioner: matrix type=" << typeid(*sp).name()
-              // << " n_free=" << n_free << " nnz=" << nnz << std::endl;
 
     if (FileExists(config_string))
     {
@@ -270,12 +263,38 @@ namespace ngs_amgx
     setup_done = false;
   }
 
-  void AMGXPreconditioner :: Mult (const ngla::BaseVector & x, ngla::BaseVector & y) const
+  void AMGXEngine :: FreeDeviceBuffers ()
+  {
+    if (d_free_idx) cudaFree(d_free_idx);
+    if (d_rhs) cudaFree(d_rhs);
+    if (d_sol) cudaFree(d_sol);
+    d_free_idx = nullptr; d_rhs = d_sol = nullptr; d_n = d_nfull = 0;
+  }
+
+  void AMGXEngine :: Apply (const ngla::BaseVector & x, ngla::BaseVector & y) const
   {
     EnsureInitialized();
     EnsureSetup();
-    auto fx = x.FVDouble();
-    auto fy = y.FVDouble();
+
+    auto dx = dynamic_cast<const ngla::DeviceVector<double>*> (&x);
+    auto dy = dynamic_cast<ngla::DeviceVector<double>*> (&y);
+    if (dx && dy && d_n > 0 && int(x.Size()) == d_nfull && int(y.Size()) == d_nfull)
+      {
+        const double * px = reinterpret_cast<const double*> (dx->DevBufferRO()->DevicePtr()) + dx->DevOffset();
+        double * py = reinterpret_cast<double*> (dy->DevBufferRW()->DevicePtr()) + dy->DevOffset();
+        amgx_device_gather (px, d_free_idx, d_rhs, d_n);
+        cudaMemsetAsync (d_sol, 0, sizeof(double) * d_n, 0);
+        CheckAMGX(AMGX_vector_upload(amgx_b, d_n, 1, d_rhs), "AMGX_vector_upload(b, device)");
+        CheckAMGX(AMGX_vector_upload(amgx_x, d_n, 1, d_sol), "AMGX_vector_upload(x, device)");
+        CheckAMGX(AMGX_solver_solve(solver, amgx_b, amgx_x), "AMGX_solver_solve");
+        CheckAMGX(AMGX_vector_download(amgx_x, d_sol), "AMGX_vector_download(device)");
+        cudaMemsetAsync (py, 0, sizeof(double) * d_nfull, 0);
+        amgx_device_scatter (d_sol, d_free_idx, py, d_n);
+        return;
+      }
+
+    auto fx = x.FV<double>();
+    auto fy = y.FV<double>();
     fy = 0.0;
 
     int n_free = static_cast<int>(free_dof_indices.Size());
@@ -296,6 +315,47 @@ namespace ngs_amgx
 
     for (int i = 0; i < n_free; ++i)
       fy[free_dof_indices[i]] = sol[i];
+  }
+
+  // ------------------------------------------------------- form-based wrapper
+
+  AMGXPreconditioner :: AMGXPreconditioner (std::shared_ptr<ngcomp::BilinearForm> bfa,
+                                            const ngstd::Flags & flags)
+    : ngcomp::Preconditioner(bfa, flags)
+  {
+    engine.Configure(flags);
+    free_dofs = bfa->GetFESpace()->GetFreeDofs(bfa->UsesEliminateInternal());
+  }
+
+  AMGXPreconditioner :: AMGXPreconditioner (std::shared_ptr<ngcomp::BilinearForm> bfa,
+                                            const ngstd::Flags & flags,
+                                            const std::string & name)
+    : ngcomp::Preconditioner(bfa, flags, name)
+  {
+    engine.Configure(flags);
+    free_dofs = bfa->GetFESpace()->GetFreeDofs(bfa->UsesEliminateInternal());
+  }
+
+  void AMGXPreconditioner :: Update ()
+  {
+  }
+
+  void AMGXPreconditioner :: FinalizeLevel(const ngla::BaseMatrix* mat)
+  {
+    this->mat = mat;
+    engine.SetMatrix(mat, free_dofs);
+  }
+
+  // ----------------------------------------------------- matrix-based wrapper
+
+  AMGXMatrix :: AMGXMatrix (std::shared_ptr<ngla::BaseMatrix> amat,
+                            std::shared_ptr<ngcore::BitArray> freedofs,
+                            const ngstd::Flags & flags)
+    : mat(amat), free_dofs(freedofs)
+  {
+    if (!mat) throw ngstd::Exception("AMGXMatrix: matrix is null");
+    engine.Configure(flags);
+    engine.SetMatrix(mat.get(), free_dofs);
   }
 
   static ngcomp::RegisterPreconditioner<AMGXPreconditioner> reg_amgx("amgx");
